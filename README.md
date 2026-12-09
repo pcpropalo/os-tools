@@ -26,8 +26,8 @@ Restoring it means unpacking the image into the root of a partition.
 Neither takes an installer or more than a few minutes.
 
 > Status **Alpha** (v26.12-alpha). Menu items, file names and CLI flags
-> may still change. Tested on Arch Linux. Distributions that produce
-> their initramfs with `mkinitcpio` or `dracut` (Void, openSUSE,
+> may still change. Tested on Arch-based Linux. Distributions that produce
+> their initramfs with `mkinitcpio` or `dracut` (Void-based, openSUSE,
 > Ubuntu 25.10 and later, for example) can also be packed; the
 > package-update and cleanup menu items remain Arch-specific.
 
@@ -422,6 +422,7 @@ documentation before a rebuild.
   session disappear unless rebuilt into a new image.
 - Manual boot entries are part of the design, not a missing feature:
   the script keeps the user in control of the bootloader.
+> Undocumented features are undocumented.
 
 #### License
 
