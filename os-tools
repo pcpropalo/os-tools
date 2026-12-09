@@ -1,0 +1,1054 @@
+#!/bin/bash
+# os-tools — squashfs Arch packaging toolkit v26.12-alpha
+# https://github.com/pcpropalo/os-tools
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 pcpropalo
+# Check&edit with AI tools
+#
+# os-tools for creating and loading an image of the current Arch-based OS from a single file.
+# os-tools implements the basic tasks and logic of the concepts of containerization,
+# immutability, portability and atomicity of updates for the entire user OS at once.
+# deps: squashfs-tools, mkinitcpio or dracut, binutils, util-linux
+# Usage: sudo os-tools   (no arguments for the interactive menu)
+
+#set -eEuo pipefail
+#trap 's=$?; echo "$0: Error on line "$LINENO": $BASH_COMMAND"; exit $s' ERR
+#exec 3>/tmp/os-tools.log
+#BASH_XTRACEFD=3
+#set -x #set +x # disable log
+
+### Variables ###
+    ap="$(readlink -en "${BASH_SOURCE:-$0}")" #the absolute path to the os-tools script #realpath -ez
+    fp=$(dirname "$ap") #the full path to the os-tools directory
+    mp=$(findmnt -n -o target -T "$ap") #mount point
+    sp=${fp#"$mp"}; sp="/${sp#/}" #the short path to the os-tools directory
+    #sp="/$(basename $fp)" # no more than 1 level deep
+    lb=$(findmnt -n -o label -T "$ap") #label
+    uu=$(findmnt -n -o uuid -T "$ap") #UUID
+    fstype=$(findmnt -n -o fstype -T "$ap")
+    avail=$(findmnt -n -o avail -T "$ap") #df -hl --sync
+    tm=$(free -m | awk '/Mem/ {print int($2)}') #total mem mb
+    fm=$(free -m | awk '/Mem/ {print int($7)}') #available mem mb
+### Checks ###
+    trap 'exit 130' INT TERM
+    exec 9<"$fp"
+    #FIXME flock: pidof and ps miss the process when started with an absolute path or from other shell sessions.
+    # pidof -o %PPID -x $ap >/dev/null &&  #ps -C $sp or ps a
+    if ! flock -n 9; then
+    echo "   Error: os-tools is already running, only one copy is allowed to run."
+    sleep 3; exit 1
+    fi
+
+if ! [[ "$(id -u)" == 0 ]]; then
+    echo "   Error: os-tools requires root privileges.
+   Use: sudo $0"
+    sleep 3; exit 1
+fi
+
+if [[ $mp == "/" || $uu == "" ]]; then
+   echo "   Error: os-tools is running from $fp (mount point: $mp).
+   Warning! os-tools works only from mount points that are not
+ a direct part of rootfs, because os-tools running from a directory of the
+ running OS cannot create an image of that OS inside itself.
+ For os-tools to work correctly, just put this file on any disk partition
+ with ext4, btrfs or xfs and at least 15 GB of free space, in a folder with
+ an arbitrary name outside the rootfs of the running OS."
+ #TODO add space calculation relative to the current size, multiplied by * 1.5
+    read -sn1 -p "   Press any key to exit..."; echo; exit
+fi
+
+if ! [[ $fstype == "ext4" || $fstype == "btrfs" || $fstype == "xfs" ]]; then
+   echo "   os-tools is running from $fp   fstype: $fstype
+    For os-tools to work correctly, just put this file on any disk partition
+ with ext4, btrfs or xfs and at least 15 GB of free space, in a folder with
+ an arbitrary name outside the rootfs of the running OS."
+ #TODO add space calculation relative to the current size, multiplied by * 1.5
+    sleep 8; exit
+fi
+
+if [[ -d $fp/os-tmp ]]; then
+    umount "$fp"/os-tmp 2>/dev/null
+    if mountpoint -q "$fp"/os-tmp; then
+    echo "   Error: failed to unmount $fp/os-tmp — the directory is busy. Free it and run again."
+    sleep 3; exit 1
+    fi
+    rmdir "$fp"/os-tmp 2>/dev/null
+fi
+
+### Functions ###
+_cleanup_bind(){ #Unmounting and removing the os-tmp bind directory.
+    mountpoint -q "$fp"/os-tmp && umount "$fp"/os-tmp 2>/dev/null
+    rmdir "$fp"/os-tmp 2>/dev/null
+    return 0
+}
+
+_check_tools(){ #Checking the tools needed for the assembly.
+    command -v mksquashfs >/dev/null || { echo "   Error: mksquashfs not found (squashfs-tools)."; sleep 2; return 1; }
+    command -v unsquashfs >/dev/null || { echo "   Error: unsquashfs not found (squashfs-tools)."; sleep 2; return 1; }
+if ! command -v mkinitcpio >/dev/null && ! command -v dracut >/dev/null; then
+    echo "   Error: neither mkinitcpio nor dracut found — cannot build a bootable UKI image.
+   Install one of them with your package manager and try again."; sleep 2; return 1
+fi
+}
+
+#=== -s ===#
+_dir2squashfs(){ #Compressing this directory into a squashfs archive here.
+    local src path dir d2s
+    src=${1%/}
+if [[ -z $src ]]; then echo "   Error: specify a directory."; sleep 2; return 1; fi
+    path=$(dirname "$src")
+    dir=$(basename "$src")
+    d2s=${dir}.sfs
+if [[ -z $dir || $dir == "." || $dir == ".." ]]; then
+    echo "   Error: specify a directory name (a path is allowed)."; sleep 2; return 1
+fi
+if [[ -f "${path}/${d2s}" ]]; then
+    echo "Sorry, ${d2s} already exists!"; sleep 2; return 1
+fi
+    echo -e "  ::: compressing /${dir} into ${d2s}, please wait...\n"
+    mksquashfs "${path}"/"${dir}" "${path}"/"${d2s}" -comp zstd -b 256K -Xcompression-level 13 -noappend -wildcards -e 'var/lib/upower/*' 'var/lib/logrotate.status' 'tmp/OS-*'
+if [[ $? != 0 ]]; then echo "Error dir2squashfs"; sleep 2; return 1; fi
+}
+#=== -d ===#
+_squashfs2dir(){ #Extract this squashfs archive here.
+    local s2d path name dir rc=0
+for s2d in "$@"; do
+    s2d=${s2d%/}
+if [[ -z $s2d ]]; then rc=1; continue; fi
+    path=$(dirname "$s2d")
+    name=$(basename "$s2d")
+    dir=${name%.*}
+if [[ -z $dir ]]; then echo "   Error: cannot determine the directory name for ${name}."; sleep 2; rc=1; continue; fi
+if [[ -d "${path}/${dir}" ]]; then
+    echo "Sorry, /${dir} already exists!"; sleep 2; rc=1; continue
+fi
+    echo -e "  ::: extracting ${name} to /${dir}, please wait...\n"
+    unsquashfs -f -dest "${path}/${dir}" "$s2d"
+if [[ $? != 0 ]]; then echo "Error squashfs2dir"; sleep 2; rc=1; fi
+done
+    return $rc
+}
+#=== -l ===#
+_squashfs2loop(){ #Mount-unmount this squashfs archive here.
+    local s2l path name dir rc=0
+for s2l in "$@"; do
+    s2l=${s2l%/}
+if [[ -z $s2l ]]; then rc=1; continue; fi
+    path=$(dirname "$s2l")
+    name=$(basename "$s2l")
+    dir=${name%.*}
+if [[ -z $dir ]]; then echo "   Error: cannot determine the directory name for ${name}."; sleep 2; rc=1; continue; fi
+if mountpoint -q "${path}/${dir}"; then
+    if [[ $(findmnt -n -o FSTYPE --target "${path}/${dir}") == squashfs ]]; then
+    umount "${path}/${dir}" && rmdir "${path}/${dir}" &&
+    echo -e "\n  ${name} unmounted, directory /${dir} removed." || rc=1
+    else
+    echo "   Error: /${dir} is a mount point, but not squashfs. Leaving it alone."
+    sleep 2; rc=1
+    fi
+elif [[ -d "${path}/${dir}" ]]; then
+    echo "Sorry, /${dir} already exists and is not a mountpoint."; sleep 2; rc=1; continue
+elif mkdir "${path}/${dir}" && mount -t squashfs "$s2l" "${path}/${dir}" -o loop; then
+    echo -e "\n  ${name} will be mounted read-only into a directory of the same name
+  in this folder. To unmount ${name} and remove that directory,
+  run squashfs2loop on ${name} again"
+  read -sn1 -t 5 -p " Press any key to continue (autocontinue in 5 seconds)..."
+else
+    rmdir "${path}/${dir}" 2>/dev/null; rc=1
+fi
+done
+    return $rc
+}
+#=== -r ===#
+_squashfs2root(){ #Extract this squashfs archive to the root system. Dangerous hack for personal use only.
+    local s2r
+for s2r in "$@"; do
+    echo -e -n "\033[1m\n  Warning! Everything in $(basename "${s2r}") will be extracted into the root of your system!
+  This makes sense only if the contents of $(basename "${s2r}") are
+  a rarely used application packed by you personally and needed right now.\n\033[0m
+  Extraction will add the application files to the current system, replacing
+  their copies in case of name conflicts. Also, outdated application libraries
+  may work incorrectly or not work at all in the current rolling system,
+  (in that case $(basename "${s2r}") should be rebuilt (see the OS documentation)).
+  Everything in $(basename "${s2r}") - like any other change in the OS -
+  is stored in RAM and is valid only until reboot.
+  Rebuilding the OS is strongly discouraged while rarely used applications
+  are attached to the current session this way. If you need them
+  permanently as part of the OS, reboot into the original system,
+  install the applications, configure them, and rebuild the OS in the updated state.
+\033[1m\n  Think carefully, then press [Enter] to continue or [Ctrl+C] to abort...\033[0m"
+    read
+    echo -e "\n  ::: extracting $(basename "${s2r}") to /, please wait...\n"
+    unsquashfs -f -dest / "${s2r}"
+if [[ $? != 0 ]]; then echo "Error"; sleep 2; return 1; fi
+    echo "  Done! The contents of $(basename "${s2r}") have been extracted into the root of your system
+  and are available until reboot. If something works incorrectly, reboot the OS."
+    sleep 5
+done
+}
+_run_update(){ #One update run (used again after the keyring repair).
+if [[ -e /usr/bin/pikaur ]]; then
+    echo -e "\n  ::: starting pikaur -Syyu...\n"
+    pikaur -Syyu --color always 2>&1 | tee "${log_file}"
+else
+    echo -e "\n  ::: starting pacman -Syyu...\n"
+    pacman -Syyu --color always 2>&1 | tee "${log_file}"
+fi
+    return ${PIPESTATUS[0]}
+}
+_swapfile_on(){ #Temporary 4G swap file on the images partition for a bulky update.
+    local f="$fp"/os-tools.swap a
+    if [[ $fstype == xfs ]]; then
+    echo -e "\n  ::: xfs does not support swap files. Use changes=$sp."; sleep 3; return 1
+    fi
+    a=$(findmnt -b -n -o avail -T "$fp") #bytes, no locale and commas
+    if [[ ${a:-0} -lt 5368709120 ]]; then
+    echo -e "\n  ::: less than 5 GB free on the images partition: 4 GB is needed for swap plus headroom.
+ Free some space or use changes=$sp."; sleep 3; return 1
+    fi
+    swap_active=1 #from now on the EXIT trap removes the incomplete file
+    rm -f "$f"
+    if [[ $fstype == btrfs ]]; then
+    : > "$f" && chattr +C "$f" && btrfs property set "$f" compression none || { _swapfile_off; return 1; }
+    fi
+    fallocate -l 4G "$f" 2>/dev/null || dd if=/dev/zero of="$f" bs=1M count=4096 status=none || { _swapfile_off; return 1; }
+    chmod 600 "$f" && mkswap "$f" >/dev/null && swapon "$f" || { _swapfile_off; return 1; }
+    echo -e "\n  ::: swap file $f (4 GB) enabled. It will be disabled and removed after the update."
+}
+_swapfile_off(){ #Disconnecting and removing the temporary swap file.
+    swapoff "$fp"/os-tools.swap 2>/dev/null
+    rm -f "$fp"/os-tools.swap
+    swap_active=
+    return 0
+}
+#=== 1 ===#
+_packages_update(){ #Updating packages, package dependency checking and searching for orphan packages.
+    local log_file="/tmp/pacman_update.log" exit_code ask
+    #TODO check freshness and update the keys:
+    #pacman-key --init && pacman-key --populate archlinux archlinuxcn chaotic-aur
+    
+if ! command -v pacman >/dev/null; then
+    echo -e "\n  ::: package update is only available on Arch-based systems.
+   Update the system with its native package manager."
+    read -sn1 -p "   Press any key to return to the menu..."; echo; return
+fi
+
+if ip route get 8.8.8.8 &> /dev/null; then
+    echo -e "\n  ::: checking internet connection... OK"
+else
+#if ip route get 8.8.8.8 &> /dev/null; then
+    #mirror=$(grep -m1 '^Server' /etc/pacman.d/mirrorlist 2>/dev/null | awk '{print $3}')
+    #if [[ -n $mirror ]] && curl -fsI --max-time 5 "$mirror" &> /dev/null; then
+        #echo -e "\n  ::: checking internet connection... OK"
+    #else
+        #echo -e "\n  ::: checking internet connection... Warning: 
+    #a route to 8.8.8.8 exists, but the mirror ${mirror:-—}
+    #is currently unavailable or does not respond within 5 sec.
+    #Check DNS/provider blocking or the mirrors in /etc/pacman.d/mirrorlist.\n
+       #Continue trying (Enter) / abort (Ctrl+C)..."
+        #read -t 10 || true
+    #fi
+#else
+    echo -e "\n  ::: checking internet connection... Error:
+   no internet connection, package update is impossible."
+	read -sn1 -p "   Press any key to return to the menu..."; echo; return
+fi
+
+if ! [[ -e /usr/bin/pikaur ]]; then
+    echo -e "\n pikaur (a pacman wrapper that works with the AUR, including as root) is not installed
+ and is strongly recommended. If you prefer another pacman wrapper for AUR packages,
+ do that separately, manually, as an unprivileged user."; sleep 3
+    if pacman -Si pikaur &>/dev/null; then
+    echo -n "   Install pikaur? Enter Y (yes) or N (no), timeout 7 sec..."
+    read -t 7 ask
+    case $ask in
+        Y|y|yes|Yes) pacman -S --needed pikaur 2>/dev/null ;;
+    esac
+    else
+    echo -e "\n pikaur is unavailable in the enabled repositories (it is usually installed from the AUR).
+ Install pikaur in your usual way or update AUR packages manually."; sleep 3
+    fi
+fi
+    echo -e "\n  ::: RAM: ${fm} MB available out of ${tm} MB; free on the images partition ($sp): ${avail}."
+    _run_update; exit_code=$?
+if [[ "${exit_code}" -ne 0 ]] && grep -qiE 'PGP|signature|unknown trust|required key missing|expired|invalid|untrusted' "${log_file}"; then
+    echo -e "\n  ::: looks like a key/signature problem. Likely fix:
+   pacman -Sy --needed archlinux-keyring && pacman-key --populate archlinux
+   (for third-party repos — reinstall their *-keyring and populate <name>)
+   If that does not help — pacman-key --refresh-keys (slow, needs network)."
+    read -t 15 -p "   Run the first two commands and retry the update? [y/N] " ask
+    if [[ $ask =~ ^[Yy]([Ee][Ss])?$ ]]; then
+        pacman -Sy --needed --noconfirm archlinux-keyring && pacman-key --populate archlinux
+        _run_update; exit_code=$?
+    fi
+fi
+if [[ "${exit_code}" -ne 0 ]]; then
+if grep -qiE 'not enough free disk space|No space left on device|failed to commit transaction' "${log_file}"; then
+	if ! grep -q 'changes=' /proc/cmdline; then
+	echo -e "\n Warning! The system update failed.
+ Ignore this message if the failure is not related to the available RAM.
+ Of ${tm} MB total memory only ${fm} MB is free now. This may be insufficient
+ for a rare and therefore large update of the OS running and updated entirely in RAM.
+ To temporarily work around the lack of memory during large updates, manually
+ add the parameter changes=$sp to the current boot entry in the bootloader menu
+ (usually grub.cfg on the EFI partition), next to $(cat /proc/cmdline), and reboot.
+ Booting with the extra parameter changes=$sp creates the changes directory in $sp,
+ where all changes made while configuring and updating the OS are stored (within
+ the $avail available to you), which bypasses the memory limit and lets you update the OS.
+ However, after rebuilding the OS with all current changes (menu items 3 or 4),
+ remove the changes=$sp parameter in the bootloader menu to restore the normal RAM boot.
+ Only after that, and after rebooting into the rebuilt OS image, the $sp/changes directory
+ can (and should) be safely removed with all its contents."
+	read -t 15 -p "   Create a temporary 4 GB swap file on the images partition and retry? [y/N] " ask
+	if [[ $ask =~ ^[Yy]([Ee][Ss])?$ ]]; then
+	    _swapfile_on && { _run_update; exit_code=$?; _swapfile_off; }
+	fi
+	if [[ "${exit_code}" -ne 0 ]]; then
+	read -sn1 -p "   Press any key to return to the menu..."; echo
+	fi
+	else
+	echo -e "\n  ::: update failed: no space left on the images partition ($sp).
+ Free space on the partition or build the image on another partition."
+	read -sn1 -p "   Press any key to return to the menu..."; echo
+	fi
+elif grep -qiE 'failed retrieving file|failed to synchronize|Could not resolve|download library error' "${log_file}"; then
+	echo -e "\n  ::: package download errors. Check the network or the mirrors in
+   /etc/pacman.d/mirrorlist; after changing a mirror, run pacman -Syyu."
+	read -sn1 -p "   Press any key to return to the menu..."; echo
+else
+	read -sn1 -p "   Package update failed. Press any key to return to the menu..."; echo
+fi
+fi
+if [[ "${exit_code}" -eq 0 ]]; then
+    echo -e "\n  ::: os-tools package dependency checking, including file system support..."
+    pacman -S --needed squashfs-tools mkinitcpio binutils systemd btrfs-progs exfatprogs e2fsprogs f2fs-tools dosfstools ntfs-3g xfsprogs
+    echo -e "\n  ::: search for orphan packages..."
+	orphan_packages=$(pacman -Qdttq)
+	if [ -z "$orphan_packages" ]; then
+		echo " no orphan packages found"
+	else
+		echo " orphans: $orphan_packages"
+		pacman -Rsn "$orphan_packages"
+	fi
+fi
+    return
+}
+
+#=== 2 ===#
+_cleaning(){ #Cleaning of unnecessary files by BleachBit settings and your choice. #TODO paccache -rk0
+    local ask
+#TODO adapt to find and remove initramfs* with other names
+if [[ -e /boot/initramfs-linux.img ]]; then
+    echo -e -n "\n   If you do not plan to boot the system unpacked from the image,
+   then delete /boot/initramfs-linux.img and /boot/initramfs-linux-fallback.img?
+   Please enter Y(yes) or N(no), timeout 7 sec..."
+    read -t 7 ask
+    case $ask in
+        Y|y|yes|Yes)
+        echo -e "\n  ::: cleaning by choice..."
+        rm -rv /boot/initramfs-linux-fallback.img /boot/initramfs-linux.img 2>/dev/null ;;
+    esac
+fi
+if command -v bleachbit >/dev/null; then
+    echo -e "\n  ::: cleaning by BleachBit settings..."
+    bleachbit -c --preset 2>/dev/null
+elif [[ $DISPLAY || $WAYLAND_DISPLAY ]]; then
+    echo -n "   Install the BleachBit cleaning app?
+   Enter Y (yes) or N (no), timeout 7 sec..."
+    read -t 7 ask
+    case $ask in
+        Y|y|yes|Yes) pacman -S --needed bleachbit 2>/dev/null &&
+        echo -e "\n   Before restarting the cleanup, configure BleachBit according to your choice.\n" && sleep 2 && return ;;
+    esac
+else
+    echo -e "\n   BleachBit is not installed and no graphical session is available — cleanup by its settings skipped."
+    sleep 2
+fi
+if [[ -n "$(ls -A /var/cache/pacman/pkg 2>/dev/null)" ]]; then
+    echo -e -n "\n\n   Deleting the cache of installed packages will reduce the OS image."
+    pacman -Scc
+fi
+    echo -e "\n     The cleanup is complete."
+    return
+}
+
+_create_links(){ #Creating os-tools desktop-entries in the root user profile. # FIXME *.nemo_action
+if [[ $DISPLAY || $WAYLAND_DISPLAY ]]; then
+    if ! [[ -d "$1" ]]; then mkdir -p "$1"; fi &&
+    cat <<EOF > "$1/os-tools.desktop"; chmod u+x "$1/os-tools.desktop"
+[Desktop Entry]
+Type=Application
+Name=os-tools
+Encoding=UTF-8
+Exec=$ap
+Categories=Other;
+NoDisplay=false
+Terminal=true
+Comment=os-tools
+Icon=clip
+EOF
+
+    cat <<EOF > "$1/dir2squashfs.desktop"; chmod u+x "$1/dir2squashfs.desktop"
+[Desktop Entry]
+Type=Application
+Name=dir2squashfs
+Encoding=UTF-8
+Exec=$ap -s %f
+Categories=Other;
+NoDisplay=true
+Terminal=true
+Comment=Compressing this directory into a squashfs archive
+Icon=clip
+MimeType=inode/directory
+EOF
+    cat <<EOF > "$1/squashfs2dir.desktop"; chmod u+x "$1/squashfs2dir.desktop"
+[Desktop Entry]
+Type=Application
+Name=squashfs2dir
+Encoding=UTF-8
+Exec=$ap -d %F
+Categories=Other;
+NoDisplay=true
+Terminal=true
+Comment=Extract this squashfs archive to here
+Icon=clip
+MimeType=application/vnd.squashfs
+EOF
+    cat <<EOF > "$1/squashfs2loop.desktop"; chmod u+x "$1/squashfs2loop.desktop"
+[Desktop Entry]
+Type=Application
+Name=squashfs2loop
+Encoding=UTF-8
+Exec=$ap -l %F
+Categories=Other;
+NoDisplay=true
+Terminal=true
+Comment=Mount/umount this squashfs archive to here
+Icon=clip
+MimeType=application/vnd.squashfs
+EOF
+
+    cat <<EOF > "$1/squashfs2root.desktop"; chmod u+x "$1/squashfs2root.desktop"
+[Desktop Entry]
+Type=Application
+Name=squashfs2root
+Encoding=UTF-8
+Exec=$ap -r %F
+Categories=Other;
+NoDisplay=true
+Terminal=true
+Comment=Extract this squashfs archive to the root system
+Icon=clip
+MimeType=application/vnd.squashfs
+EOF
+
+    if ! [[ -e "$1/mimeinfo.cache" ]]; then
+    printf '[MIME Cache]\napplication/vnd.squashfs=squashfs2dir.desktop;squashfs2loop.desktop;squashfs2root.desktop;\ninode/directory=dir2squashfs.desktop;\n' > "$1"/mimeinfo.cache
+    elif ! grep -q '^application/vnd.squashfs=' "$1"/mimeinfo.cache; then
+    printf 'application/vnd.squashfs=squashfs2dir.desktop;squashfs2loop.desktop;squashfs2root.desktop;\n' >> "$1"/mimeinfo.cache
+    fi
+    echo -e "\n  ::: os-tools desktop entries have been created in $1"
+fi
+}
+
+_select_vmlinuz(){
+    local currvmlinuz PS3 vmlinuz src
+    currvmlinuz="/usr/lib/modules/$(uname -r)/vmlinuz"
+if [[ -e $currvmlinuz ]]; then
+    echo -e "\n  ::: copying the kernel of the running system..."
+    src=$currvmlinuz
+    cp -a -v "$src" "$1" || { echo "   Error: failed to copy the kernel."; sleep 2; return 1; }
+else
+    vmlinuz=(/usr/lib/modules/*/vmlinuz)  #to array
+    if [[ ! -e ${vmlinuz[0]} ]]; then
+        echo "   Error: no kernels found in /usr/lib/modules/*/vmlinuz."; sleep 2; return 1
+    fi
+    if [[ ${#vmlinuz[@]} -eq 1 ]]; then
+        echo -e "\n  ::: copying the updated kernel version..."
+        src=${vmlinuz[0]}
+        cp -a -v "$src" "$1" || { echo "   Error: failed to copy the kernel."; sleep 2; return 1; }
+    else
+        PS3=$'\n'"  Please select the currently loaded or updated kernel from the list installed: "
+        echo -e "\n  found:"
+        select vmlinuz in "${vmlinuz[@]}"; do
+            if [[ -n $vmlinuz ]]; then
+                echo -e "\n  ::: Copying the kernel..."
+                cp -a -v "$vmlinuz" "$1" || { echo "   Error: failed to copy the kernel."; sleep 2; return 1; }
+                break
+            else
+                echo "  Incorrect choice. Please select a number from the list."
+            fi
+        done
+    fi
+fi
+}
+
+_create_initcpio(){ #Creating of the OS-initramfs by mkinitcpio
+    mkdir -p /tmp/OS-initcpio/hooks /tmp/OS-initcpio/install
+
+    cat <<"EOF" > /tmp/OS-mkinitcpio.conf
+HOOKS=(base udev block keyboard autodetect microcode modconf kms keymap consolefont filesystems fsck OS-hook)
+MODULES=(i915 nouveau radeon vfat ext4 ext2 btrfs iso9660 fuse loop squashfs overlay)
+BINARIES=(fsck ntfs-3g fsck.ext4 e2fsck fsck.vfat dosfsck fsck.btrfs btrfs btrfsck fsck.xfs xfs_repair)
+FILES=()
+EOF
+
+    cat <<"EOF" > /tmp/OS-initcpio/hooks/OS-hook
+#!/bin/sh
+run_latehook() {
+    mount "$root" /real_root
+    echo "  ::: Mounting $sfs as root..."
+    mount "/real_root/$sfs" /new_root -t squashfs -o loop &&
+    l_d=$(mktemp -d -p /) ##/run instead of / leaves mount points in /run/tmp????
+    mount --move /new_root "$l_d"
+
+if [ -n "$changes" ]; then
+    changes_dir="/real_root/${changes}/changes"
+    changes_dir=$(readlink -f "$changes_dir")
+	[ -d "${changes_dir}/upper" ] || mkdir -p "${changes_dir}/upper"
+	[ -d "${changes_dir}/work" ] ||	mkdir -p "${changes_dir}/work"
+	mount -t overlay -o lowerdir="${l_d}",upperdir="${changes_dir}/upper",workdir="${changes_dir}/work" rootfs /new_root
+else
+    u_d=$(mktemp -d -p /) ##/run instead of / leaves mount points in /run/tmp????
+    mount -t tmpfs cowspace "$u_d"
+    mkdir -p "$u_d/upper" "$u_d/work"
+    mount -t overlay -o lowerdir="$l_d",upperdir="$u_d/upper",workdir="$u_d/work" rootfs /new_root
+fi
+
+    umount -l /real_root
+}
+EOF
+
+    cat <<"EOF" > /tmp/OS-initcpio/install/OS-hook
+#!/bin/sh
+build(){
+    add_dir /new_root
+    add_dir /real_root
+    add_module loop
+    add_module squashfs
+    add_module overlay
+    add_runscript
+}
+help(){
+    cat << HELPEOF
+    Creating the OS initramfs that mounts a squashfs container of an Arch-based OS into overlayfs.
+    In the bootloader menu, add the path to the squashfs image of your OS to the kernel parameters:
+    sfs=/[dir]/[name].sfs For example: root=LABEL='System' rw sfs=/OS/OS.sfs
+HELPEOF
+}
+EOF
+}
+
+_create_dracut(){ #Creating of the OS-initramfs by dracut
+    local kver vmlinuz rc
+    for vmlinuz in /usr/lib/modules/*/vmlinuz; do
+        if cmp -s "$1" "$vmlinuz"; then kver=${vmlinuz%/*}; kver=${kver##*/}; break; fi
+    done ### FIXME ??? kver=$(ls /usr/lib/modules | head -n1); vmlinuz="/usr/lib/modules/$kver/vmlinuz"
+if [[ -z $kver ]]; then
+    echo "   Error: kernel version of $1 not found in /usr/lib/modules."; sleep 2; return 1
+fi
+
+    local dracut_dir=/tmp/OS-dracut
+    rm -rf "$dracut_dir" && mkdir -p "$dracut_dir"/modules.d
+    for f in /usr/lib/dracut/*; do
+        [[ $f == */modules.d ]] || ln -s "$f" $dracut_dir/
+    done
+    ln -s /usr/lib/dracut/modules.d/* $dracut_dir/modules.d/
+    mkdir -p $dracut_dir/modules.d/99os-init
+
+    cat <<"EOF" > $dracut_dir/modules.d/99os-init/module-setup.sh
+#!/bin/sh
+check() {
+    require_kernel_modules loop squashfs overlay || return 1
+    return 255 #only by --add "os-init" of os-tools
+}
+depends() {
+    echo base
+}
+installkernel() {
+    hostonly="" instmods i915 nouveau radeon vfat ext4 ext2 btrfs iso9660 fuse loop squashfs overlay
+}
+install() {
+    inst_multiple mkdir mount umount mktemp readlink losetup
+    inst_hook pre-pivot 50 "$moddir/OS-init.sh"
+}
+EOF
+
+    cat <<"EOF" > $dracut_dir/modules.d/99os-init/OS-init.sh
+#!/bin/sh
+# dracut pre-pivot hook, the same as the run_latehook of the mkinitcpio OS-hook.
+# Add the path to the squashfs-image of your OS to the bootloader parameters:
+# sfs=/[dir]/[name].sfs For example: root=LABEL='System' rw sfs=/OS/OS.sfs
+command -v getarg > /dev/null || . /lib/dracut-lib.sh
+    root=$(getarg "root=")
+    sfs=$(getarg "sfs=")
+    changes=$(getarg "changes=")
+if [ -z "$sfs" ]; then
+    warn "OS: sfs= not found in the bootloader parameters."
+    return 1
+fi
+
+    mkdir -p /real_root
+    mount "$root" /real_root || return 1
+    l_d=$(mktemp -d -p /) ##/run instead of / leaves mount points in /run/tmp???? 
+    mount "/real_root/${sfs}" "$l_d" -t squashfs -o loop || return 1
+
+if [ -n "$changes" ]; then
+    changes_dir="/real_root/${changes}/changes"
+    changes_dir=$(readlink -f "$changes_dir")
+    [ -d "${changes_dir}/upper" ] || mkdir -p "${changes_dir}/upper"
+    [ -d "${changes_dir}/work" ] ||	mkdir -p "${changes_dir}/work"
+    mount -t overlay -o lowerdir="${l_d}",upperdir="${changes_dir}/upper",workdir="${changes_dir}/work" rootfs "$NEWROOT"
+else
+    u_d=$(mktemp -d -p /) ##/run instead of / leaves mount points in /run/tmp????
+    mount -t tmpfs cowspace "$u_d"
+    mkdir -p "$u_d/upper" "$u_d/work"
+    mount -t overlay -o lowerdir="${l_d}",upperdir="$u_d/upper",workdir="$u_d/work" rootfs "$NEWROOT"
+fi
+
+    umount -l /real_root
+EOF
+
+    dracutbasedir=$dracut_dir dracut -v --force --no-hostonly --no-hostonly-cmdline --add "os-init" \
+        --tmpdir /tmp --kver "$kver" --kernel-image "$1" --uefi "$2"
+    rc=$?
+    #TODO add saving the initramfs to /tmp/OS-initramfs.img
+    rm -rf "$dracut_dir"
+    return $rc
+}
+
+_create_boot(){ #Manual creation of boot entries in the Grub bootloader.
+    echo -e "  Warning! You have booted with the parameters:
+    $(cat /proc/cmdline)
+  To boot the OS from $sp/OS.sfs later, you need to add a corresponding
+  boot entry to the bootloader menu
+  (usually /boot/grub/grub.cfg on the EFI partition) using this template: (file and directory names can be changed)\n"
+    cat <<EOF
+###
+menuentry 'OS from OS.sfs+OS.efi' {
+  search --set -f $sp/OS.efi
+  chainloader $sp/OS.efi root=UUID=$uu rw sfs=$sp/OS.sfs
+}
+###
+EOF
+    [[ -n $lb ]] && echo -e "  it is clearer to address rootfs by the unique partition label (if one exists)
+  chainloader $sp/OS.efi root=LABEL='$lb' rw sfs=$sp/OS.sfs"
+    cat <<EOF
+
+ Similarly, check for or create a boot entry to be able to boot
+ from archive.sfs — the known-good previous version of the OS
+ (archive.sfs is created on every OS rebuild by renaming OS.sfs)
+###
+menuentry 'OS from archive.sfs+archive.efi'{
+search --set -f $sp/archive.efi
+chainloader $sp/archive.efi root=UUID=$uu rw sfs=$sp/archive.sfs
+}
+###
+  the command: lsblk -f -o model,path,label,uuid,fstype
+  helps you identify the available disks, partitions, identifiers and labels
+EOF
+  #or blkid -c /dev/null -s LABEL -s UUID -s TYPE
+  echo -e "\n\033[1m  Do not close this window and do not reboot the OS
+  until you have added the boot entries to grub\033[0m..."
+}
+#=== 3 ===#
+_rebuild_OS(){ #Rebuilding of the OS.
+    local ask rc had_os idirs
+if [[ $(grep -ow archive.sfs /proc/cmdline) ]]; then
+    echo -e "\n Warning! You booted from archive.sfs for a reason, possibly because of OS.sfs problems.
+ Rebuilding the OS from the archive is not allowed, since the existing OS.sfs would become archive.sfs
+ and you would lose the archive. A test build (menu item 4) is allowed.
+ If the reason for booting from the archive was the base OS.sfs not working, it is better
+ to replace the OS.sfs and OS.efi files with their archive counterparts by a simple rename.\n"
+    echo -n "     Rebuild from archive.sfs anyway? Type yes: "
+    read ask
+    [[ $ask == yes ]] || return
+elif [[ $(grep -ow test.sfs /proc/cmdline) ]]; then
+    echo -e -n "\n Warning! You booted from test.sfs for a reason.
+ Rebuilding the OS from test.sfs will replace the existing OS.sfs and become the main system.
+ Make sure this is exactly what you want, and not a rebuild of the test variant (menu item 4).\n"
+    echo -n "     Rebuild from test.sfs anyway? Type yes: "
+    read ask
+    [[ $ask == yes ]] || return
+elif ! [[ $(grep -w lowerdir=/tmp /proc/mounts) ]]; then
+#elif ! [[ $(findmnt -n -o FSTYPE /) == overlay ]]; then #TODO choose the better one
+    echo -e "\n Warning! Rebuilding is recommended only from an OS booted
+ normally from a previously created OS.sfs, test.sfs or archive.sfs image...
+ It is safer to do a trial test build of the currently booted OS (menu item 4).\n"
+    echo -n "   Creating an OS.sfs image from the currently booted OS will replace OS.sfs
+                if it exists in the launch directory, and booting it will require
+                a matching boot entry in the bootloader menu. If you insist, type yes: "
+    read ask
+    [[ $ask == yes ]] || return
+elif ! [[ $(grep -ow OS.sfs /proc/cmdline) ]]; then
+    echo -e "\n Warning! You booted with the parameters: $(cat /proc/cmdline)
+ os-tools reserves the names archive.sfs, OS.sfs, test.sfs
+ for normal operation, so rebuilding the current system is available only
+ as a test build (menu item 4); its result can be renamed afterwards.\n"
+    echo -n "   Rebuild and rename afterwards anyway? Type yes: "
+    read ask
+    [[ $ask == yes ]] || return
+fi
+    echo -e -n "\033[1m\n Rebuilding the OS with all current changes.\033[0m
+ The build is performed in the current os-tools launch directory ($fp)
+ and automatically replaces OS.sfs and OS.efi. The previous version is kept there
+ under the name archive.sfs and can be used for rollback.
+ Before starting, it is recommended to check that all changes are final,
+ update packages and apply the necessary settings, close running applications...
+ then remove everything unnecessary, including with BleachBit...
+\033[1m\n Warning! While the squashfs archive is being created, do not use the system,
+ do not install, run or configure applications, do not modify files...\033[0m
+\n  Press [Enter] to continue, or [Ctrl+C] to abort..."
+    read
+    _check_tools || { read -sn1 -p "   Press any key to return to the menu..."; echo; return; }
+    echo "  ::: sync - writing data buffered in memory to disk..."
+    _create_links "$HOME/.local/share/applications"
+    sync && sleep 1
+    _select_vmlinuz /tmp/OS-vmlinuz || return
+    echo -e "\n  ::: bind-mounting the root of the running system and compressing it into squashfs...\n
+  please wait for the process to finish; you have a few minutes for a stretch or a coffee...\n"
+    build_stage=1
+    rm -f "$fp"/os-tmp.sfs "$fp"/os-tmp.efi #temporary working names
+
+if ! mount --mkdir --bind / "$fp"/os-tmp; then
+    echo -e -n "\033[1m\n- - - Warning! Failed to prepare the root for compression.- - -\033[0m"
+    read -sn1 -p "   Read the error information and press any key to exit..."; echo; exit 1
+fi
+if ! _dir2squashfs "$fp"/os-tmp; then
+    _cleanup_bind
+    echo -e -n "\033[1m\n- - - Warning! Failed to create the squashfs image.- - -\033[0m"
+    read -sn1 -p "   Read the error information and press any key to exit..."; echo; exit 1
+fi
+    _cleanup_bind
+
+    echo -e "\n  ::: creating OS-initramfs...\n"   
+#if [[ -e /usr/lib/systemd/boot/efi/linuxx64.efi.stub ]]; then #TODO or [ -d /sys/firmware/efi ] && echo "UEFI" || echo "Legacy BIOS"
+#else
+    #echo "   For distributions without systemd OS-initramfs.img OS-vmlinuz copied to OS,
+    #to boot OS.sfs, you need to make a boot entry in the grub menu in the usual style"
+    #cp -a /tmp/OS-vmlinuz $fp; cp -a /tmp/OS-initramfs.img $fp
+#fi
+
+if command -v mkinitcpio >/dev/null; then
+    if _create_initcpio; then
+        idirs=()
+        for d in /usr/lib/initcpio /etc/initcpio /tmp/OS-initcpio; do [[ -d $d ]] && idirs+=(-D "$d"); done
+        if [[ ! -d /usr/lib/initcpio && ! -d /etc/initcpio ]]; then
+            echo "   Error: initcpio hook directories not found (/usr/lib/initcpio, /etc/initcpio)."
+            rc=1
+        else
+            mkinitcpio -n -g /tmp/OS-initramfs.img -S autodetect -k /tmp/OS-vmlinuz "${idirs[@]}" -c /tmp/OS-mkinitcpio.conf -U "$fp"/os-tmp.efi --no-cmdline #--cmdline /proc/cmdline
+            rc=$?
+        fi
+    else
+        rc=1
+    fi
+elif command -v dracut >/dev/null; then
+    _create_dracut /tmp/OS-vmlinuz "$fp"/os-tmp.efi
+    rc=$?
+else
+    rc=1
+fi
+
+if [[ $rc -ne 0 || ! -s "$fp"/os-tmp.sfs || ! -s "$fp"/os-tmp.efi ]]; then
+    _cleanup_bind; rm -f "$fp"/os-tmp.sfs "$fp"/os-tmp.efi; build_stage=
+    echo -e -n "\033[1m\n- - - Warning! Something went wrong.- - -\033[0m"
+    read -sn1 -p "   Read the error information and press any key to exit..."; echo; exit 1
+fi
+    unsquashfs -s "$fp"/os-tmp.sfs >/dev/null 2>&1 || { _cleanup_bind; rm -f "$fp"/os-tmp.sfs "$fp"/os-tmp.efi; build_stage=; echo -e "\n   Error: the image is not readable."; exit 1; }
+
+    had_os=
+if [[ -e $fp/OS.sfs ]]; then
+    ln -f "$fp"/OS.sfs "$fp"/archive.sfs || { echo "   Error: failed to save archive.sfs"; exit 1; }
+    had_os=1
+fi
+if [[ -e $fp/OS.efi ]]; then
+    ln -f "$fp"/OS.efi "$fp"/archive.efi || { echo "   Error: failed to save archive.efi"; exit 1; }
+fi
+    mv -f "$fp"/os-tmp.sfs "$fp"/OS.sfs
+    mv -f "$fp"/os-tmp.efi "$fp"/OS.efi
+    #( cd "$fp" && sha256sum OS.sfs OS.efi > OS.sha256 ) #checksums
+    build_stage=
+
+if [[ -n $had_os ]]; then
+    echo -e -n "\033[1m\n   Done! The OS has been updated with all current changes.\033[0m
+   The previous OS version is saved in $fp/archive.sfs (with archive.efi)
+    and can be used for fallback boot and rollback by renaming."
+    echo -e "\n   If you booted with the changes=$sp parameter —
+    after rebooting, remove it from the boot entry and only then
+    delete the $sp/changes directory." #TODO show only when changes= is set
+else
+    echo -e "\033[1m\n   Done! The OS is saved in $fp/OS.sfs with all current changes.\033[0m\n"
+    _create_boot
+fi
+    echo -e -n "\n   Press [Enter] to exit... "
+    read; exit 0
+}
+#=== 4 ===#
+_test_build(){ #Test build of the current OS.
+    local rc idirs
+    echo -e -n "\033[1m""\n Test build of the booted Arch-based OS with all current changes.\033[0m
+ The build is performed in the current os-tools launch directory ($fp)
+ and automatically replaces test.sfs and test.efi if they exist.
+ Before starting, it is recommended to check that all changes are final,
+ update packages and apply the necessary settings, close running applications...
+ then remove everything unnecessary, including with BleachBit...
+\033[1m\n Warning! While the squashfs archive is being created, do not use the system,
+ do not install, run or configure applications, do not modify files...\033[0m
+\n  Press [Enter] to continue, or [Ctrl+C] to abort..."
+    read
+    _check_tools || { read -sn1 -p "   Press any key to return to the menu..."; echo; return; }
+    echo "  ::: sync - writing data buffered in memory to disk..."
+    _create_links "$HOME/.local/share/applications"
+    sync && sleep 1
+    _select_vmlinuz /tmp/test-vmlinuz || return
+    echo -e "\n  ::: bind-mounting the root of the running system and compressing it into squashfs...\n
+  please wait for the process to finish; you have a few minutes for a stretch or a coffee...\n"
+    build_stage=1
+    rm -f "$fp"/os-tmp.sfs "$fp"/os-tmp.efi #temporary working names
+
+if ! mount --mkdir --bind / "$fp"/os-tmp; then
+    echo -e -n "\033[1m\n- - - Warning! Failed to prepare the root for compression.- - -\033[0m"
+    read -sn1 -p "   Read the error information and press any key to exit..."; echo; exit 1
+fi
+if ! _dir2squashfs "$fp"/os-tmp; then
+    _cleanup_bind
+    echo -e -n "\033[1m\n- - - Warning! Failed to create the squashfs image.- - -\033[0m"
+    read -sn1 -p "   Read the error information and press any key to exit..."; echo; exit 1
+fi
+    _cleanup_bind
+
+    echo -e "\n  ::: creating test-initramfs...\n"
+if command -v mkinitcpio >/dev/null; then
+    if _create_initcpio; then
+        idirs=()
+        for d in /usr/lib/initcpio /etc/initcpio /tmp/OS-initcpio; do [[ -d $d ]] && idirs+=(-D "$d"); done
+        if [[ ! -d /usr/lib/initcpio && ! -d /etc/initcpio ]]; then
+            echo "   Error: initcpio hook directories not found (/usr/lib/initcpio, /etc/initcpio)."
+            rc=1
+        else
+            mkinitcpio -n -g /tmp/test-initramfs.img -S autodetect -k /tmp/test-vmlinuz "${idirs[@]}" -c /tmp/OS-mkinitcpio.conf -U "$fp"/os-tmp.efi --no-cmdline
+            rc=$?
+        fi
+    else
+        rc=1
+    fi
+elif command -v dracut >/dev/null; then
+    _create_dracut /tmp/test-vmlinuz "$fp"/os-tmp.efi
+    rc=$?
+else
+    rc=1
+fi
+
+if [[ $rc -ne 0 || ! -s "$fp"/os-tmp.sfs || ! -s "$fp"/os-tmp.efi ]]; then
+    _cleanup_bind; rm -f "$fp"/os-tmp.sfs "$fp"/os-tmp.efi; build_stage=
+    echo -e -n "\033[1m\n- - - Warning! Something went wrong.- - -\033[0m"
+    read -sn1 -p "   Read the error information and press any key to exit..."; echo; exit 1
+fi
+    unsquashfs -s "$fp"/os-tmp.sfs >/dev/null 2>&1 || { _cleanup_bind; rm -f "$fp"/os-tmp.sfs "$fp"/os-tmp.efi; build_stage=; echo -e "\n   Error: the image is not readable."; exit 1; }
+    mv -f "$fp"/os-tmp.sfs "$fp"/test.sfs
+    mv -f "$fp"/os-tmp.efi "$fp"/test.efi
+    #( cd "$fp" && sha256sum test.sfs test.efi > test.sha256 ) #checksums
+    build_stage=
+
+    echo -e -n "\033[1m\n   Done! The current Arch-based OS is saved in $fp/test.sfs\033[0m\n"
+    echo -e "  Warning! You have booted with the parameters:
+    $(cat /proc/cmdline)
+  To boot the OS from $sp/test.sfs later, you need to add a corresponding
+  boot entry to the bootloader menu —
+  usually /boot/grub/grub.cfg on the EFI partition — using this template:
+     (file and boot directory names can be changed)\n"
+    cat <<EOF
+###
+menuentry 'TestOS from test.sfs+test.efi'{
+  search --set -f $sp/test.efi
+  chainloader $sp/test.efi root=UUID=$uu rw sfs=$sp/test.sfs
+}
+###
+EOF
+    [[ -n $lb ]] && echo -e "  it is clearer to address rootfs by the unique partition label (if one exists)
+  chainloader $sp/test.efi root=LABEL='$lb' rw sfs=$sp/test.sfs"
+    echo -e "\n\033[1m  Do not close this window and do not reboot the OS
+  until you have added the boot entries to grub\033[0m..."
+
+   echo -e -n "\n   Press [Enter] to exit... "
+   read; exit 0
+}
+#=== 5 ===#
+_readme(){
+    clear 2>/dev/null
+    cat <<EOF | more
+                ===== $(echo -e "\033[1m os-tools readme:\033[0m") =====
+$(sed -n '2,13p' "$ap")
+
+ === $(echo -e "\033[1mlaunch:\033[0m") ===
+ For os-tools to work correctly, just put this file on any disk partition
+ (fs: ext4, btrfs, xfs) with at least 15 GB of free space, in a folder with
+ an arbitrary name outside the rootfs of the running OS.
+ #TODO add space calculation relative to the current size, multiplied by * 1.5
+ Run os-tools in a terminal, as the superuser, as an executable program.
+ In the launch directory ($fp at the moment) os-tools creates a squashfs image
+ and a unified kernel image of the current Arch-based OS (hereafter the OS) to boot in three variants:
+   1) test.sfs + test.efi - for the first build, testing, creating OS profiles...
+   2) OS.sfs + OS.efi - for the main use...
+   3) archive.sfs + archive.efi - the previous version of OS.sfs, used for rollback.
+ === $(echo -e "\033[1mboot:\033[0m") ===
+ Before rebooting, in your usual way, in the grub bootloader menu
+ (usually /boot/grub/grub.cfg on the EFI partition or by editing /etc/grub.d/40_custom)
+ you must add the corresponding boot entries,
+ substituting the real file (test,OS,archive...) and directory names for each variant:
+
+menuentry 'OS from name.sfs'{
+   search --set -f /Dir/name.efi
+   chainloader /Dir/name.efi root=LABEL='your_label' rw sfs=/Dir/name.sfs
+}
+ Where:
+ - For the current launch directory $ap
+   Dir $sp  LABEL='$lb'   UUID=$uu
+ - Binding rootfs to the unique partition label is more convenient and clearer; the UUID
+   variant root=UUID=your_uuid comes from the output of: lsblk -f -o model,path,label,uuid,fstype
+ - rw - mounts the partition with the booted OS image writable and visible.
+ - OS images, apart from the names reserved for normal os-tools operation (test,OS,archive.sfs),
+   can have any names and extensions and live in the same or different directories.
+ - Specify the image boot directory without the mount point "$mp",
+   shortening the current full path $fp to $sp
+ - The boot entry creation option is not automated because of the complexity of error-free
+   implementation in a particular environment and the risk of losing understanding and control.
+ - OS images can be moved to another directory or disk partition by simple copying
+   with manual editing of boot entries; no installation is needed, but to avoid confusion
+   with DE-integrated os-tools links, rebuild the OS from it after moving.
+ - OS(test,archive).efi - a Unified kernel image; for maximum compatibility and portability
+   it is generated with the autodetect hook disabled and the microcode integrated (if installed).
+ - Other UKI boot options: https://wiki.archlinux.org/title/Unified_kernel_image
+ === $(echo -e "\033[1mtmpfs:\033[0m") ===
+ The booted OS image file is mounted into overlayfs read-only
+ and is not modified, which allows stress-testing the OS and working as root.
+ All changes in the running OS go to memory - to tmpfs - and can be saved
+ only until reboot. This speeds up the OS and sharply reduces wear on disk media,
+ but is sensitive to the amount of available RAM (8 GB and more recommended) and to cluttering the OS with data files.
+ Hence it is fundamentally important to follow the style $(echo -e '\033[1m"System separate from Data":\033[0m')
+ root fs, the OS and its settings, including the home directory - separately, os-tools - separately,
+ Data: documents, downloads, music, video, photos... - only outside the home directory and the OS.
+ And total cleanliness in the Desktop folder - like on a real desk. :)
+ If you cherish the habit of mixing system and data, os-tools will not be to your taste.
+ To shrink the OS image, os-tools offers a cleanup option driven by your BleachBit
+ preset - removing superfluous files, caches, unused locales... - and by your choice.
+ It also makes sense to delete installed documentation and add to /etc/pacman.conf
+ a line banning installation of rarely used informational parts of packages:
+ NoExtract = /usr/share/doc/* usr/share/gtk-doc/html/* usr/share/info/* /usr/share/backgrounds/gnome/* /usr/share/gnome/help/* /usr/share/gtk-doc/html/* /usr/share/info/* /usr/share/licenses/* /usr/share/man/*
+ === $(echo -e "\033[1mintegration:\033[0m") ===
+ os-tools never changes your original operating system uncontrollably or without explicit consent.
+ Read the interactive prompts carefully while working. For DE integration there is an option
+ to create, in the root home directory, desktop files linking to os-tools and the built-in
+ utilities for squashfs images. Starting os-tools as root from the 'Other' menu or the file manager
+ context menu becomes possible if the partition with the launch directory $sp is mounted;
+ consider setting up automount of the partition at OS boot, for example with gnome-disk-utility.
+ It is also handy to add to $HOME/.bashrc an alias os-tools='sudo $fp/os-tools'
+ === $(echo -e "\033[1mutilities:\033[0m") ===
+ Built-in os-tools helper utilities (Use: sudo ./os-tools -h):
+ dir2squashfs packs the selected directory into squashfs.
+ squashfs2dir extracts a squashfs image into a directory.
+ squashfs2loop mounts/unmounts a squashfs image in a directory, read-only.
+ squashfs2root copies a squashfs image into the root fs, for rarely used bulky applications.
+ === $(echo -e "\033[1mbackups and changes=:\033[0m") ===
+ OS.sfs — a file; it and its copies — in any folders, with any name, on any media
+  — are the backup of the current OS. You decide: where, when, which and how many
+ — different or identical OS images — you need to keep, adding paths to them in the bootloader.
+ archive.sfs — the renamed OS.sfs of the previous OS version, not a "rollback system".
+ When booting with the changes=$sp parameter
+ the contents of the $sp/changes folder are overlaid on top of the booted OS image.
+ Therefore, after rebuilding with the changes=$sp parameter, remove or comment out this parameter in the boot entry, reboot into the new OS.sfs, and only then delete $sp/changes.
+ WARNING: deleting $sp/changes is mandatory to avoid version collisions of settings, applications and files when booting again with changes= AFTER A GAP.
+ Reusing changes= is allowed ONLY WITHOUT A BREAK, for example to keep OS changes across reboots during a long initial OS setup to the user's preferences.
+ That is the only sensible scenario for the option of saving OS changes into a separate directory,
+ besides running short on RAM during large updates and installing bulky applications.
+ === $(echo -e "\033[1mwhat goes into the image:\033[0m") ===
+ Only the OS root, except for directories mounted in tmpfs
+ (/dev, /proc, /sys, /run, /tmp). Anything mounted outside the root is not included.
+ === $(echo -e "\033[1mconclusions:\033[0m") ===
+ With os-tools you can compress your configured Arch Linux and any of its derivatives into a single file;
+ you can completely remove the original uncompressed OS from the root of the partition,
+ move it, or restore it from the image anywhere. You can create an OS variant
+ for every family member, immutable unless changed deliberately, with minimal maintenance effort...
+ Your OS becomes both a compact archive and a protected container that is always with you.
+ 
+               === Undocumented features are undocumented :) ===
+                                    ===
+EOF
+    echo -e -n "\n   Press [Enter] to return to the menu... "
+    read
+    return
+}
+
+_main_menu(){ #os-tools menu.
+while :; do
+   echo -e -n "\033[1m\n     OS update and rebuild sequence, available options:\033[0m
+  1) Update packages. Search for orphan packages.
+  2) Remove unnecessary files, locales and caches by BleachBit settings.
+  3) Rebuild the OS itself with all current changes.
+  4) Test build of the currently booted Arch-based OS.
+  5) os-tools readme.
+  0) Exit
+  \n     Choose the required number and press [Enter]..."
+
+    read n || exit 0
+case $n in
+    1) _packages_update;;
+    2) _cleaning;;
+    3) _rebuild_OS;;
+    4) _test_build;;
+    5) _readme;;
+    0) exit;;
+    *) echo "   Input '$n' not recognized. Enter a number 0-5."; sleep 2;;
+esac
+done
+}
+#=== -i ===#
+_OS_info(){
+    local f
+    echo -e "\033[1m   os-tools info:\033[0m
+  RAM: ${fm} MB available out of ${tm} MB
+  cmdline: $(cat /proc/cmdline)
+  sfs=$sp   changes= $(grep -o 'changes=[^ ]*' /proc/cmdline || echo none)
+  LABEL='$lb'  UUID=$uu  fs: $fstype
+  Available on the disk partition: $avail
+  Used in the os-tools launch directory — $fp: "
+    for f in archive.efi archive.sfs OS.efi OS.sfs test.efi test.sfs; do [[ -e $fp/$f ]] && echo "  $f  $(du -h "$fp/$f" | cut -f1)"; done
+}
+#=== -h ===#
+_os-tools_help(){ #Options
+    echo -e "\033[1m   os-tools, available options:\033[0m
+   no arguments - Launch os-tools in interactive mode
+  -d [/path/file.sfs] - squashfs2dir - Extract this squashfs archive here.
+  -l [/path/file.sfs] - squashfs2loop - Mount-unmount this squashfs archive here.
+  -r [/path/file.sfs] - squashfs2root - Extract this squashfs archive to the root system.
+  -s [/path/dir] - dir2squashfs - Compressing this directory into a squashfs archive.
+  -i  Info: boot mode, paths, labels, free space, images in $fp (no build).
+  -h  Help
+  Options not listed here are available only in interactive mode"
+    exit "${1:-0}" # handles the --help error
+}
+
+    trap 'exit 130' INT TERM
+    trap '[[ -n $build_stage ]] && { _cleanup_bind; rm -f "$fp"/os-tmp.sfs "$fp"/os-tmp.efi; }; [[ -n $swap_active ]] && _swapfile_off' EXIT
+
+### CLI options. Main. ###
+if [[ $# = 0 ]]; then
+    clear 2>/dev/null
+    echo "     ::: launching os-tools in interactive mode from $fp... "
+    _main_menu ### Run os-tools
+fi
+
+#FIXME ? "-" is not handled, do not add
+while getopts ":hd:l:r:s:i" opt; do
+case $opt in
+    d) _squashfs2dir "$OPTARG" "${@:$OPTIND}"; exit $?;;
+    l) _squashfs2loop "$OPTARG" "${@:$OPTIND}"; exit $?;;
+    r) _squashfs2root "$OPTARG" "${@:$OPTIND}"; exit $?;;
+    s) _dir2squashfs "$OPTARG"; exit $?;;
+    i) _OS_info; exit 0;;
+    h) _os-tools_help;;
+    *) _os-tools_help 2;;
+esac
+done
+### end ###
