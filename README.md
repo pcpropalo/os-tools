@@ -12,9 +12,10 @@ unless it is written into a new image or redirected to the optional
 The image is made from the running system, not from a package list or a
 recipe. What is installed and configured at build time is what boots
 later. That makes the same file both the operating system and its
-backup: copy it to another disk or machine, rename it, keep several
-versions — each copy boots a complete system. Nothing has to be
-installed on the target, and no separate backup procedure is involved.
+backup: copy the image, with its `.efi`, to another disk or machine,
+rename it, keep several versions — each copy boots a complete system.
+Nothing has to be installed on the target, and no separate backup
+procedure is involved.
 
 A collection of systems is therefore just a collection of files. A base
 system, a work profile, a separate machine for someone else, a
@@ -89,9 +90,11 @@ and cleanup menu items do not apply there.
 The squashfs contains the root filesystem of the running system:
 everything installed in `/usr`, `/etc`, `/home`, `/var` and the rest,
 with owners, permissions and extended attributes. Virtual filesystems
-mounted in memory (`/dev`, `/proc`, `/sys`, `/run`, `/tmp`) are not
-included, and neither is anything mounted from outside the root —
-separate data disks, network shares, removable media.
+and in-memory mounts (`/dev`, `/proc`, `/sys`, `/run`, and `/tmp` when
+it is a tmpfs) are not included. Neither are filesystems mounted
+separately under the root — a separate `/home`, `/boot` or `/var`, a
+data disk, a network share — the build copies the root filesystem
+itself, not its submounts.
 
 The unified kernel image contains the kernel of the running system, an
 initramfs built for this layout, and the microcode available at build
@@ -100,7 +103,9 @@ or in non-hostonly mode (`dracut`), so it does not depend on the
 hardware of the machine that produced it. Booting it on another UEFI
 machine is intended to work, as long as the image and the partition
 around it are reachable; hardware support still depends on the kernel
-and the modules included at build time.
+and the modules included at build time. When booting an image directly,
+the bootloader is not part of it: it stays on its own partition and
+chainloads the `.efi` file.
 
 At boot the initramfs finds the partition named in `root=`,
 loop-mounts the `.sfs` read-only, and puts an overlayfs on top. By
@@ -216,9 +221,17 @@ different ones. Each needs its own entry with the correct `sfs=` path.
 
 Moving an image to another directory or partition is a copy of the
 `.sfs` and `.efi` pair plus an edit of the two paths in its boot entry.
-Nothing is installed, and the image does not care where it lives. After
-moving the script itself, rebuild once from the new place: the desktop
-entries it creates point to the script's absolute path.
+Nothing is installed, and the image does not care where it lives, as
+long as the bootloader can read the partition. After moving the script
+itself, rebuild once from the new place: the desktop entries it creates
+point to the script's absolute path.
+
+Names and locations are free. Apart from the three names the script
+reserves for rollback, an image can be called `work`, `2026-06`,
+`clean` or anything else; a directory can hold one pair or a dozen. The
+files are independent and do not share state, so a single partition is a
+good home for a whole collection. The only requirement is that each
+boot entry points to the right `.efi` and `.sfs`.
 
 Restoring works in the other direction. Unpack an image into the root of
 a partition (`unsquashfs -d /mnt/target image.sfs`), set up the
