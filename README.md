@@ -139,7 +139,7 @@ Put the script on the data partition, in a directory of any name, and
 start it as root:
 
 ```shell
-cd /mnt/data/os-dir
+cd /path/to/os-dir
 curl -O https://raw.githubusercontent.com/pcpropalo/os-tools/main/os-tools
 chmod +x os-tools
 sudo ./os-tools
@@ -185,7 +185,7 @@ What the lines mean:
   kernel image and makes it the current root for the following
   commands.
 - `/Dir/` is the path from the root of that partition, not from the
-  mount point. If the script sits at `/mnt/data/os-dir`, the path is
+  mount point. If the script sits at `/mnt/System/os-dir`, the path is
   `/os-dir`; if it sits at the root of the partition, it is `/`.
 - `chainloader` starts the unified kernel image.
 - `root=LABEL='your_label'` names the same partition. A unique label is
@@ -214,8 +214,8 @@ menuentry 'OS from archive.sfs' {
 ```
 
 Images other than the reserved `OS`, `test` and `archive` can have any
-names and extensions, and can live in the same directory or in
-different ones. Each needs its own entry with the correct `sfs=` path.
+names, and can live in the same directory or in different ones.
+Each needs its own entry with the correct `sfs=` path.
 
 #### Moving, renaming, restoring
 
